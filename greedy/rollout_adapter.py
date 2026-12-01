@@ -24,6 +24,7 @@ def rollout_config(config, s_node, theta_node, rollouts_dir):
         max_theta_pairs=config.max_theta_pairs,
         rollout_dir=Path(rollouts_dir) / f"{s_node.s_id}_{theta_node.theta_id}",
         d_cur_source="synthetic", holdout_fraction=config.holdout_fraction,
+        reference_split_dir=config.reference_split_dir,
         source=config.single_source, eval_device=config.eval_device,
         nn_device=config.nn_device, utility_exact_evaluator=config.utility_exact_evaluator,
         utility_exact_torch_epochs=config.utility_exact_torch_epochs,
@@ -46,7 +47,6 @@ def rollout_config(config, s_node, theta_node, rollouts_dir):
 
 
 def core_config(runtime, guided, theta):
-    # Existing full-train/hold row signals and column scopes remain intact.
     return replace(legacy._build_core_config(guided, theta),
                    reference_split_dir=runtime.reference_split_dir)
 
@@ -76,7 +76,7 @@ def rollout_node(*, config, s_node, theta_node, rollouts_dir):
     guided = rollout_config(config, s_node, theta_node, rollouts_dir)
     folder = legacy.ensure_dir(Path(guided.rollout_dir))
     core = core_config(config, guided, theta_node.theta)
-    state = legacy.prepare_context(core)
+    state = legacy.prepare_search_context(core)
     state = legacy.build_cards_and_validate(state, show_progress=legacy.progress_enabled(core))
     state = legacy.initialize_selector_and_pool(state)
     state = legacy.build_preselected_valid(state)
@@ -96,16 +96,17 @@ def rollout_node(*, config, s_node, theta_node, rollouts_dir):
         pareto_report=report, state=state, search_objectives=objectives)
     metric = metric_config(config, guided)
     save_json(folder / "protocol_manifest.json", {
-        "reference_split_dir": str(config.reference_split_dir),
+        "reference_split_dir": str(config.reference_split_dir) if config.reference_split_dir is not None else None,
         "evaluation": legacy._json_safe(metric.__dict__),
         "selection_dcr_align_mode": core.dcr_align_mode,
         "repair_signal": "existing legacy_v19 full-train/hold row signals in configured column scopes",
         "repair_reference": str(state.dataset_ctx.holdout_source_path),
-        "test_used_for_outer_search_reward": True,
-        "shared_code_modified": False,
+        "search_evaluation_sources": state.dataset_ctx.search_evaluation_sources,
     })
-    metrics = evaluate_single_selection(config=metric, selection_name="selection_pareto",
-                                        df=frame, eval_dir=folder / "eval")
+    metrics = evaluate_single_selection(
+        config=metric, selection_name="selection_pareto", df=frame,
+        eval_dir=folder / "eval", search_validation=True,
+    )
     if metric.dcr_align_mode == "query_batches_full_train_v1":
         if metrics.get("protocol_id") != metric.dcr_align_mode:
             raise RuntimeError("Greedy evaluation did not execute the requested query-batch protocol")
@@ -122,6 +123,7 @@ def rollout_node(*, config, s_node, theta_node, rollouts_dir):
     for name, value in {
         "metrics_summary": metrics, "feedback": feedback, "guard": guard,
         "reward": {"Q_self": reward, "reward": reward, "reward_available": available,
+                   "search_evaluation_sources": metrics["search_evaluation_sources"],
                    "guard_pass": bool(guard.get("pass", False))},
     }.items():
         save_json(folder / f"{name}.json", legacy._json_safe(value))

@@ -13,9 +13,8 @@ PROPOSAL_SOURCE = "random_column_edit"
 
 @dataclass
 class GreedyRuntimeConfig(V2MCTSConfig):
-    """Greedy-only extensions; the shared V2 configuration stays unchanged."""
+    """Additional evaluation settings for random-proposal baselines."""
 
-    reference_split_dir: Path | None = None
     evaluation_dcr_align_mode: str = "paired_nn_coreset"
     evaluation_dcr_repeats: int = 10
     evaluation_dcr_seed: int | None = None
@@ -159,6 +158,7 @@ def greedy_run_metadata(config: GreedyColumnConfig) -> dict[str, object]:
         "greedy_max_fraction": config.greedy_max_fraction,
         "column_cap_policy": "floor(fraction * eligible_columns)" if config.greedy_max_fraction is not None else "fixed_size",
         "evaluation_dcr_protocol": config.evaluation_dcr_align_mode,
+        "utility_evaluation_role": "search_validation",
         "repair_signal_protocol": "legacy full-train/hold per-row signals; existing column scopes",
         "hill_climb_steps": int(config.hill_climb_steps),
         "neighbors_per_step": int(config.neighbors_per_step),
