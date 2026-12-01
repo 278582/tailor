@@ -18,13 +18,14 @@ from .tabdiff_density import TabDiffMetricRunner
 from .timing import add_summary_elapsed
 
 
-def prepare_metric_objects(config: MetricConfig) -> dict[str, Any]:
+def prepare_metric_objects(config: MetricConfig, *, search_validation: bool = False) -> dict[str, Any]:
     config = apply_census_runtime_profile(config)
     dataset_ctx = resolve_tabdiff_selection_context(
         dataset_name=config.dataset_name,
         seed=config.seed,
         holdout_fraction=config.holdout_fraction,
         reference_split_dir=config.reference_split_dir,
+        search_validation=search_validation,
     )
     artifact_root = dataset_ctx.artifact_root if config.artifact_dir is None else config.artifact_dir
     paths = build_artifact_paths(config, artifact_root)
@@ -52,7 +53,8 @@ def prepare_metric_objects(config: MetricConfig) -> dict[str, Any]:
         device=eval_device,
         metric_list=["density", "dcr"],
         real_data_path=dataset_ctx.train_source_path,
-        test_data_path=dataset_ctx.test_source_path,
+        # TabDiff calls its primary DCR reference "test" even during policy search.
+        test_data_path=dataset_ctx.holdout_source_path if search_validation else dataset_ctx.test_source_path,
         val_data_path=dataset_ctx.holdout_source_path,
         nn_query_batch_size=config.nn_query_batch_size,
         nn_reference_chunk_size=config.nn_reference_chunk_size,
@@ -125,16 +127,22 @@ def evaluate_single_selection(
     selection_name: str,
     df,
     eval_dir,
+    search_validation: bool = False,
 ) -> dict[str, Any]:
-    objects = prepare_metric_objects(config)
+    objects = prepare_metric_objects(config, search_validation=search_validation)
+    dataset_ctx = objects["dataset_ctx"]
+    utility_eval_df = dataset_ctx.utility_val_df if search_validation else dataset_ctx.test_df
     summary = evaluate_one_selection(
         selection_name=selection_name,
         df=df,
         selector=objects["selector"],
         runner=objects["runner"],
         eval_dir=eval_dir,
-        test_df=objects["dataset_ctx"].test_df.copy(),
+        utility_eval_df=utility_eval_df.copy(),
+        search_validation=search_validation,
     )
+    if search_validation:
+        summary["search_evaluation_sources"] = dataset_ctx.search_evaluation_sources
     started = time.perf_counter()
     summary["audit_metrics"] = build_audit_metrics(summary)
     summary["metric_extras"] = _load_single_metric_extras(eval_dir, selection_name)

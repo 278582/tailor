@@ -6,6 +6,7 @@ from typing import Any
 import pandas as pd
 
 from .dcr import evaluate_dcr, evaluate_hold_dcr
+from .frame_canon import accepts_test_df_keyword
 from .io import save_eval_extras, save_eval_timing, save_json
 from .mle import evaluate_mle
 from .reward import compute_metric_reward
@@ -13,14 +14,18 @@ from .tabdiff_density import TabDiffMetricRunner
 from .timing import build_eval_timing
 
 
-def build_dcr_balance_summary(raw_dcr: Any) -> dict[str, Any]:
+def build_dcr_balance_summary(raw_dcr: Any, *, reference_name: str = "test") -> dict[str, Any]:
+    semantics = (
+        f"raw DCR is mean(distance_to_train < distance_to_{reference_name}); "
+        "best near 0.5; dcr_privacy_reward is higher-better"
+    )
     if raw_dcr is None:
         return {
             "raw_dcr_real_closer_rate": None,
             "target_raw_dcr": 0.5,
             "dcr_balance_error_abs": None,
             "dcr_privacy_reward": None,
-            "dcr_semantics": "raw DCR is mean(distance_to_train < distance_to_test); best near 0.5; dcr_privacy_reward is higher-better",
+            "dcr_semantics": semantics,
         }
     parsed = float(raw_dcr)
     error = abs(parsed - 0.5)
@@ -29,7 +34,7 @@ def build_dcr_balance_summary(raw_dcr: Any) -> dict[str, Any]:
         "target_raw_dcr": 0.5,
         "dcr_balance_error_abs": error,
         "dcr_privacy_reward": 1.0 - error,
-        "dcr_semantics": "raw DCR is mean(distance_to_train < distance_to_test); best near 0.5; dcr_privacy_reward is higher-better",
+        "dcr_semantics": semantics,
     }
 
 
@@ -108,7 +113,9 @@ def build_audit_metrics(summary: dict[str, Any]) -> dict[str, Any]:
     return audit
 
 
-def _run_selection_metrics(runner: TabDiffMetricRunner, df: pd.DataFrame) -> dict[str, Any]:
+def _run_selection_metrics(
+    runner: TabDiffMetricRunner, df: pd.DataFrame, *, search_validation: bool = False,
+) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     extras: dict[str, Any] = {}
     sdmetrics_seconds = 0.0
@@ -124,12 +131,16 @@ def _run_selection_metrics(runner: TabDiffMetricRunner, df: pd.DataFrame) -> dic
             out_metrics, out_extras = runner.evaluate_density(df.copy())
             sdmetrics_seconds = float(time.perf_counter() - started)
         elif metric == "dcr":
-            out_metrics, out_extras = evaluate_dcr(runner, df.copy())
+            primary_dcr = evaluate_hold_dcr if search_validation else evaluate_dcr
+            out_metrics, out_extras = primary_dcr(runner, df.copy())
             aligned_dcr_seconds = float(out_extras.pop("aligned_dcr_seconds", 0.0) or 0.0)
             aligned_dcr_timed_repeats = int(out_extras.pop("aligned_dcr_timed_repeats", 0) or 0)
             aligned_dcr_computed_repeats = int(out_extras.get("dcr_repeats", 0) or 0)
             if bool(getattr(runner, "enable_hold_dcr", False)):
-                hold_metrics, hold_extras = evaluate_hold_dcr(runner, df.copy())
+                if search_validation:
+                    hold_metrics, hold_extras = out_metrics, out_extras
+                else:
+                    hold_metrics, hold_extras = evaluate_hold_dcr(runner, df.copy())
                 out_metrics["dcr_hold"] = float(hold_metrics["dcr"])
                 if "dcr_target_pool_protocol" in hold_extras:
                     out_extras["dcr_hold_target_pool_protocol"] = hold_extras["dcr_target_pool_protocol"]
@@ -152,7 +163,8 @@ def _run_selection_metrics(runner: TabDiffMetricRunner, df: pd.DataFrame) -> dic
                 )
                 aligned_dcr_hold_seconds = float(hold_extras.get("aligned_dcr_seconds", 0.0) or 0.0)
                 aligned_dcr_hold_timed_repeats = int(hold_extras.get("aligned_dcr_timed_repeats", 0) or 0)
-                aligned_dcr_hold_computed_repeats = int(hold_extras.get("dcr_repeats", 0) or 0)
+                if not search_validation:
+                    aligned_dcr_hold_computed_repeats = int(hold_extras.get("dcr_repeats", 0) or 0)
         else:
             func = getattr(runner.metrics, f"evaluate_{metric}")
             out_metrics, out_extras = func(df.copy())
@@ -171,6 +183,7 @@ def _run_selection_metrics(runner: TabDiffMetricRunner, df: pd.DataFrame) -> dic
     }
 
 
+@accepts_test_df_keyword("utility_eval_df")
 def evaluate_one_selection(
     *,
     selection_name: str,
@@ -178,13 +191,14 @@ def evaluate_one_selection(
     selector: Any,
     runner: TabDiffMetricRunner,
     eval_dir,
-    test_df: pd.DataFrame,
+    utility_eval_df: pd.DataFrame,
+    search_validation: bool = False,
 ) -> dict[str, Any]:
     quality_rng_before = None
     if getattr(runner,"dcr_align_mode",None)=="query_batches_full_train_v1":
         import numpy as np
         quality_rng_before=np.random.get_state()
-    measured = _run_selection_metrics(runner, df)
+    measured = _run_selection_metrics(runner, df, search_validation=search_validation)
     if quality_rng_before is not None:
         import pickle
         folder=eval_dir/selection_name;folder.mkdir(parents=True,exist_ok=True)
@@ -199,7 +213,7 @@ def evaluate_one_selection(
     extras = measured["extras"]
 
     started = time.perf_counter()
-    utility_exact_report = evaluate_mle(selector, df, test_df)
+    utility_exact_report = evaluate_mle(selector, df, utility_eval_df)
     utility_exact_seconds = float(time.perf_counter() - started)
     extras = {
         **extras,
@@ -207,7 +221,9 @@ def evaluate_one_selection(
     }
 
     raw_dcr = float(metrics.get("dcr", 0.0)) if "dcr" in metrics else None
-    dcr_balance = build_dcr_balance_summary(raw_dcr)
+    dcr_balance = build_dcr_balance_summary(
+        raw_dcr, reference_name="hold" if search_validation else "test",
+    )
     raw_dcr_hold = float(metrics["dcr_hold"]) if "dcr_hold" in metrics else None
     dcr_hold_balance = build_dcr_balance_summary(raw_dcr_hold) if raw_dcr_hold is not None else None
     utility_metric = utility_exact_report.get("metric")
@@ -267,14 +283,15 @@ def evaluate_one_selection(
         summary["dcr_hold_target_pool_protocol"] = extras.get("dcr_hold_target_pool_protocol")
     if getattr(runner,"dcr_align_mode",None)=="query_batches_full_train_v1":
         from .query_batches import save_details
-        save_details(runner,summary,eval_dir/selection_name)
+        save_details(runner,summary,eval_dir/selection_name, search_validation=search_validation)
     started = time.perf_counter()
     save_eval_extras(eval_dir=eval_dir, selection_name=selection_name, extras=extras)
     save_json(eval_dir / selection_name / "utility_metrics_summary.json", utility_exact_report)
     reward_report = compute_metric_reward(
         summary=summary,
         selector=selector,
-        test_df=test_df,
+        utility_eval_df=utility_eval_df,
+        search_validation=search_validation,
     )
     summary["metric_reward"] = reward_report
     summary["metric_reward_score"] = float(reward_report.get("reward", 0.0))

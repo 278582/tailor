@@ -6,6 +6,8 @@ import math
 import numpy as np
 import pandas as pd
 
+from .frame_canon import accepts_test_df_keyword
+
 
 DEFAULT_METRIC_REWARD_RHO = 0.05
 DEFAULT_METRIC_REWARD_WEIGHTS = {
@@ -147,7 +149,8 @@ def _score_regression_utility(
     primary_score_group: str | None,
     primary_model: str | None,
     selector: Any,
-    test_df: pd.DataFrame,
+    utility_eval_df: pd.DataFrame,
+    target_role: str,
     eps: float = 1e-12,
 ) -> dict[str, Any]:
     metric_name = str(metric or "").strip()
@@ -180,36 +183,36 @@ def _score_regression_utility(
         }
 
     target_column = getattr(selector, "target_column", None)
-    if not target_column or target_column not in test_df.columns:
+    if not target_column or target_column not in utility_eval_df.columns:
         return {
             **base,
             "available": False,
-            "reason": "missing_test_target_column",
+            "reason": f"missing_{target_role}_target_column",
             "score": 0.0,
             "direction": "lower_better",
             "target_column": target_column,
         }
 
-    y_test = pd.to_numeric(test_df[target_column], errors="coerce").dropna().to_numpy(dtype=float)
-    if y_test.size < 2:
+    y_eval = pd.to_numeric(utility_eval_df[target_column], errors="coerce").dropna().to_numpy(dtype=float)
+    if y_eval.size < 2:
         return {
             **base,
             "available": False,
-            "reason": "insufficient_test_target_values",
+            "reason": f"insufficient_{target_role}_target_values",
             "score": 0.0,
             "direction": "lower_better",
             "target_column": target_column,
-            "test_target_rows": int(y_test.size),
+            f"{target_role}_target_rows": int(y_eval.size),
         }
 
-    target_raw_std = float(np.std(y_test, ddof=0))
-    y_test_eval_scale = _regression_target_eval_scale(y_test)
-    target_std = float(np.std(y_test_eval_scale, ddof=0))
+    target_raw_std = float(np.std(y_eval, ddof=0))
+    y_eval_scale = _regression_target_eval_scale(y_eval)
+    target_std = float(np.std(y_eval_scale, ddof=0))
     if not math.isfinite(target_std) or target_std <= eps:
         return {
             **base,
             "available": False,
-            "reason": "near_constant_test_target",
+            "reason": f"near_constant_{target_role}_target",
             "score": 0.0,
             "direction": "lower_better",
             "target_column": target_column,
@@ -237,9 +240,9 @@ def _score_regression_utility(
         "target_clip_max": REGRESSION_UTILITY_TARGET_CLIP_MAX,
         "relative_rmse": relative_rmse,
         "improvement_vs_mean_baseline": improvement_vs_mean,
-        "baseline": "log_clipped_test_target_mean_predictor",
+        "baseline": f"log_clipped_{target_role}_target_mean_predictor",
         "sigmoid_slope": REGRESSION_UTILITY_RELATIVE_RMSE_SIGMOID_SLOPE,
-        "normalization": "sigmoid(4 * (1 - rmse / std(log(clip(y_test, 1, 20000)))))",
+        "normalization": f"sigmoid(4 * (1 - rmse / std(log(clip(y_{target_role}, 1, 20000)))))",
     }
 
 
@@ -247,7 +250,8 @@ def _score_utility(
     *,
     summary: dict[str, Any],
     selector: Any,
-    test_df: pd.DataFrame,
+    utility_eval_df: pd.DataFrame,
+    target_role: str,
 ) -> dict[str, Any]:
     if not bool(summary.get("utility_exact_available", False)):
         return {
@@ -286,7 +290,8 @@ def _score_utility(
             primary_score_group=primary_score_group,
             primary_model=primary_model,
             selector=selector,
-            test_df=test_df,
+            utility_eval_df=utility_eval_df,
+            target_role=target_role,
         )
     return {
         "available": False,
@@ -342,11 +347,13 @@ def _shifted_weighted_geomean(
     }
 
 
+@accepts_test_df_keyword("utility_eval_df")
 def compute_metric_reward(
     *,
     summary: dict[str, Any],
     selector: Any,
-    test_df: pd.DataFrame,
+    utility_eval_df: pd.DataFrame,
+    search_validation: bool = False,
     rho: float = DEFAULT_METRIC_REWARD_RHO,
     weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
@@ -355,7 +362,10 @@ def compute_metric_reward(
         "shape": _score_unit_interval(summary.get("shape"), component="shape"),
         "trend": _score_unit_interval(summary.get("trend"), component="trend"),
         "privacy": _score_dcr_privacy(summary),
-        "utility": _score_utility(summary=summary, selector=selector, test_df=test_df),
+        "utility": _score_utility(
+            summary=summary, selector=selector, utility_eval_df=utility_eval_df,
+            target_role="val" if search_validation else "test",
+        ),
     }
     unavailable = [name for name, report in components.items() if not bool(report.get("available", False))]
     if unavailable:

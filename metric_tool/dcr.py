@@ -74,8 +74,8 @@ def _evaluate_dcr_with_encoding(
         from .target_pool_mc import evaluate, sampling_plan
         if cap:
             raise ValueError("target_pool_mc forbids dcr-cap")
-        if getattr(runner, "enable_hold_dcr", False):
-            # Validate equality without fitting or exposing test to selection callers.
+        if getattr(runner, "enable_hold_dcr", False) and encoding is not getattr(runner, "_dcr_hold_encoding", None):
+            # Validate both sizes only when computing the primary final-test audit.
             ref_rows = len(pd.read_csv(runner.test_data_path))
             hold_rows = len(pd.read_csv(runner.val_data_path))
             if ref_rows != hold_rows:
@@ -87,7 +87,7 @@ def _evaluate_dcr_with_encoding(
     return evaluate_aligned_dcr(
         syn_df=df.copy(),
         real_df=pd.DataFrame(),
-        test_df=pd.DataFrame(),
+        reference_df=pd.DataFrame(),
         info=runner.info,
         repeats=int(getattr(runner, "dcr_repeats", DEFAULT_DCR_REPEATS)),
         cap=cap,

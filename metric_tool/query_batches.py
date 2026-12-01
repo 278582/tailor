@@ -58,8 +58,37 @@ def evaluate(runner,df,encoding):
         aligned_dcr_timed_repeats=1,dcr_protocol=result['spec'])
 
 
-def save_details(runner,summary,folder):
+def _save_search_details(hold, summary, folder):
+    """Save the single train/hold comparison available during policy search."""
+    result = hold["result"]
+    batches = [
+        {"round": b["round"], "batch": b["batch"], "Share_hold": b["Share"], "query_rows": b["rows"]}
+        for b in result["batch_records"]
+    ]
+    rounds = [{"round": i, "Share_hold": rate} for i, rate in enumerate(result["round_shares"], 1)]
+    for name, values in (("all_batches.json", batches), ("all_rounds.json", rounds)):
+        (folder / name).write_text(json.dumps(values, indent=2))
+    np.savez_compressed(
+        folder / "dcr_points_and_plans.npz", plans=result["query_plans"],
+        dtrain=hold["dtrain"], dhold=hold["dreference"],
+    )
+    summary.update(
+        protocol_id=PROTOCOL, dcr_align_mode=PROTOCOL, DCR_hold=result["Share"],
+        full_query_DCR_hold=result["all_query_Share"], dcr_hold_round_shares=result["round_shares"],
+        dcr_protocol={
+            **result["spec"], "train_reference_rows": hold["train_rows"],
+            "hold_reference_rows": hold["reference_rows"], "query_rows": len(hold["dtrain"]),
+            "query_remainder_per_round": result["query_remainder"],
+            "query_plan_sha256": result["plan_sha256"], "reference_split": "hold",
+        },
+    )
+
+
+def save_details(runner,summary,folder, *, search_validation=False):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True);calls=runner._query_batch_calls
+    if search_validation:
+        _save_search_details(calls["hold"], summary, folder)
+        return
     if set(calls)!={'hold','test'}:raise ValueError('This protocol requires --enable-hold-dcr for paired auditing')
     h,t=calls['hold'],calls['test'];hr,tr=h['result'],t['result']
     if h['reference_rows']!=t['reference_rows']:raise ValueError(PROTOCOL+' requires equal hold/test reference row counts')

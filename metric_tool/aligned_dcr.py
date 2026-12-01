@@ -9,7 +9,7 @@ import pandas as pd
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import OneHotEncoder
 
-from .frame_canon import strip_string_cells
+from .frame_canon import accepts_test_df_keyword, strip_string_cells
 from .timing import accumulate_timed_dcr_repeat
 
 
@@ -437,33 +437,34 @@ class TabDiffL1Encoding:
         return np.concatenate(parts, axis=1)
 
 
+@accepts_test_df_keyword("reference_df")
 def fit_tabdiff_l1_encoding(
     real_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    reference_df: pd.DataFrame,
     info: dict[str, Any],
 ) -> TabDiffL1Encoding:
     real_df = strip_string_cells(real_df)
-    test_df = strip_string_cells(_align_frame_to_reference(test_df, real_df))
+    reference_df = strip_string_cells(_align_frame_to_reference(reference_df, real_df))
     real = _positional_frame(real_df)
-    test = _positional_frame(test_df)
+    reference = _positional_frame(reference_df)
     num_idx, cat_idx = expanded_dcr_indices(info)
     ranges: np.ndarray | None = None
     encoder: OneHotEncoder | None = None
     parts_real: list[np.ndarray] = []
-    parts_test: list[np.ndarray] = []
+    parts_reference: list[np.ndarray] = []
     if num_idx:
         num_real = real[num_idx].to_numpy(dtype=np.float64)
         ranges = np.nanmax(num_real, axis=0) - np.nanmin(num_real, axis=0)
         ranges = np.where(np.isfinite(ranges) & (ranges > 0), ranges, 1.0)
         parts_real.append(_numeric_block(real, num_idx, ranges))
-        parts_test.append(_numeric_block(test, num_idx, ranges))
+        parts_reference.append(_numeric_block(reference, num_idx, ranges))
     if cat_idx:
         cat_real = _categorical_block(real, cat_idx)
-        cat_test = _categorical_block(test, cat_idx)
+        cat_reference = _categorical_block(reference, cat_idx)
         encoder = _one_hot_encoder()
-        encoder.fit(np.concatenate([cat_real, cat_test], axis=0))
+        encoder.fit(np.concatenate([cat_real, cat_reference], axis=0))
         parts_real.append(_dense_onehot(encoder.transform(cat_real)))
-        parts_test.append(_dense_onehot(encoder.transform(cat_test)))
+        parts_reference.append(_dense_onehot(encoder.transform(cat_reference)))
     if not parts_real:
         raise ValueError("aligned DCR encoding produced no features")
     return TabDiffL1Encoding(
@@ -474,17 +475,18 @@ def fit_tabdiff_l1_encoding(
         ranges=ranges,
         encoder=encoder,
         real_x=np.concatenate(parts_real, axis=1),
-        test_x=np.concatenate(parts_test, axis=1),
+        test_x=np.concatenate(parts_reference, axis=1),
     )
 
 
+@accepts_test_df_keyword("reference_df")
 def encode_tabdiff_l1(
     real_df: pd.DataFrame,
     syn_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    reference_df: pd.DataFrame,
     info: dict[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    encoding = fit_tabdiff_l1_encoding(real_df, test_df, info)
+    encoding = fit_tabdiff_l1_encoding(real_df, reference_df, info)
     return encoding.real_x, encoding.transform(syn_df), encoding.test_x
 
 
@@ -762,10 +764,11 @@ def row_signals_from_matrices(
     }
 
 
+@accepts_test_df_keyword("reference_df")
 def evaluate_aligned_dcr(
     syn_df: pd.DataFrame,
     real_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    reference_df: pd.DataFrame,
     info: dict[str, Any],
     *,
     repeats: int = DEFAULT_DCR_REPEATS,
@@ -793,7 +796,7 @@ def evaluate_aligned_dcr(
         }
         return {"dcr": float("nan")}, extras
     if encoding is None:
-        encoding = fit_tabdiff_l1_encoding(real_df, test_df, info)
+        encoding = fit_tabdiff_l1_encoding(real_df, reference_df, info)
     syn_x = encoding.transform(syn_df)
     result = aligned_closer_rate(
         encoding.real_x,
