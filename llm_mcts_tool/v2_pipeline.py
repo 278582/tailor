@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -77,14 +78,14 @@ SOURCE_ALIASES = {
     "great": "great",
     "smote": "smote",
 }
-SOURCE_PROFILE_VERSION = "v2_source_profiles_complete_eval_v8_log_target_rmse"
+SOURCE_PROFILE_VERSION = "v2_source_profiles_v9_hold_dcr_val_utility"
 UTILITY_IMPORTANCE_PROMPT_LIMIT = 8
 UTILITY_IMPORTANCE_POOL_LIMIT = 4
 UCT_EXPLORE_SCALE_MIN = 0.01
 DCR_PROMPT_SEMANTICS = {
     "balance_signal": "raw_dcr_real_closer_rate targets 0.5; privacy_reward = 1 - abs(raw_dcr_real_closer_rate - 0.5). Treat them as one DCR balance signal.",
     "balance_direction": "privacy_reward is higher-better; raw_dcr_real_closer_rate is not monotonic higher-better or lower-better.",
-    "distance_quantiles": "dcr_real/dcr_test are nearest-neighbor distances; larger distances reduce exact-neighbor risk while raw balance stays near 0.5.",
+    "distance_quantiles": "dcr_real and dcr_test are nearest-neighbor distances to the training and DCR reference tables; larger distances reduce exact-neighbor risk while raw balance stays near 0.5.",
     "reporting_rule": "Do not count raw DCR movement and privacy_reward movement as two independent DCR changes.",
 }
 
@@ -140,6 +141,7 @@ class V2MCTSConfig:
     early_stop_stagnation_events: int = 6
     force_new_s_at_event: int | None = None
     smoke: bool = False
+    reference_split_dir: Path | None = None
 
     def __post_init__(self) -> None:
         filled = fill_none_search_fields(
@@ -472,9 +474,9 @@ def _dcr_balance_for_prompt(raw_dcr: Any, dcr_privacy: Any = None) -> dict[str, 
     if raw is None:
         balance_direction = "raw_dcr_unavailable"
     elif raw > 0.5:
-        balance_direction = "above_0.5_more_synthetic_rows_closer_to_train_than_test"
+        balance_direction = "above_0.5_more_synthetic_rows_closer_to_train_than_reference"
     elif raw < 0.5:
-        balance_direction = "below_0.5_more_synthetic_rows_closer_to_test_than_train"
+        balance_direction = "below_0.5_more_synthetic_rows_closer_to_reference_than_train"
     else:
         balance_direction = "balanced_at_0.5"
     return {
@@ -626,12 +628,19 @@ def _compact_utility_importance_for_prompt(value: Any, *, limit: int = 4) -> dic
     if isinstance(value, dict):
         top_features = list(value.get("top_features", []) or [])[:limit]
         output = {
-            key: _prompt_number(value.get(key)) if key in {"test_score"} else value.get(key)
-            for key in ("backend", "metric", "test_score", "test_score_direction", "feature_importance_method", "reason")
+            key: value[key]
+            for key in ("backend", "metric", "feature_importance_method", "reason")
             if value.get(key) is not None
         }
-        if output.get("metric") is not None:
-            output.setdefault("test_score_direction", utility_metric_direction(output.get("metric")))
+        # Older search profiles recorded the validation score under the test slot name.
+        val_score = value.get("val_score", value.get("test_score"))
+        if val_score is not None:
+            output["val_score"] = _prompt_number(val_score)
+        direction = value.get("val_score_direction", value.get("test_score_direction"))
+        if direction is not None:
+            output["val_score_direction"] = direction
+        elif output.get("metric") is not None:
+            output["val_score_direction"] = utility_metric_direction(output["metric"])
         target_scale = value.get("regression_target_transform")
         if target_scale is not None:
             output["target_scale"] = target_scale
@@ -865,7 +874,7 @@ def _feature_from_encoded_column(encoded_column: str, feature_columns: list[str]
 def _utility_feature_importance(
     *,
     train_like_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     schema_card: dict[str, Any],
     dataset_context: dict[str, Any],
     seed: int,
@@ -880,16 +889,16 @@ def _utility_feature_importance(
     train_df = _sample_frame(train_like_df[[*feature_columns, target]].dropna(subset=[target]), n=int(sample_size), seed=seed)
     if train_df[target].astype(str).nunique(dropna=True) < 2:
         return _static_utility_importance(dataset_context, reason="single_target_class")
-    test_sample = _sample_frame(test_df[[*feature_columns, target]].dropna(subset=[target]), n=int(sample_size), seed=seed + 23)
+    val_sample = _sample_frame(utility_val_df[[*feature_columns, target]].dropna(subset=[target]), n=int(sample_size), seed=seed + 23)
     categorical_columns = [column for column in feature_columns if not _is_numeric_column(column, column_types)]
     x_train = pd.get_dummies(train_df[feature_columns], columns=categorical_columns, dummy_na=True, prefix_sep="=")
-    x_test = pd.get_dummies(test_sample[feature_columns], columns=categorical_columns, dummy_na=True, prefix_sep="=")
-    x_train, x_test = x_train.align(x_test, join="outer", axis=1, fill_value=0)
+    x_val = pd.get_dummies(val_sample[feature_columns], columns=categorical_columns, dummy_na=True, prefix_sep="=")
+    x_train, x_val = x_train.align(x_val, join="outer", axis=1, fill_value=0)
     y_train, mapping = _encode_target(train_df[target])
     if len(mapping) < 2:
         return _static_utility_importance(dataset_context, reason="encoded_single_target_class")
-    y_test = test_sample[target].astype(str).map(mapping)
-    valid_test = y_test.notna()
+    y_val = val_sample[target].astype(str).map(mapping)
+    labeled_val_rows = y_val.notna()
     try:
         from xgboost import XGBClassifier
 
@@ -910,19 +919,19 @@ def _utility_feature_importance(
         model.fit(x_train.to_numpy(dtype=float), y_train.to_numpy(dtype=int))
         importances = np.asarray(getattr(model, "feature_importances_", []), dtype=float)
         metric_name = None
-        test_score = None
-        if valid_test.any():
+        val_score = None
+        if labeled_val_rows.any():
             from sklearn.metrics import accuracy_score, roc_auc_score
 
-            x_eval = x_test.loc[valid_test].to_numpy(dtype=float)
-            y_eval = y_test.loc[valid_test].to_numpy(dtype=int)
+            x_eval = x_val.loc[labeled_val_rows].to_numpy(dtype=float)
+            y_eval = y_val.loc[labeled_val_rows].to_numpy(dtype=int)
             if len(mapping) == 2 and hasattr(model, "predict_proba"):
                 proba = model.predict_proba(x_eval)[:, 1]
-                test_score = float(roc_auc_score(y_eval, proba))
+                val_score = float(roc_auc_score(y_eval, proba))
                 metric_name = "roc_auc"
             else:
                 pred = model.predict(x_eval)
-                test_score = float(accuracy_score(y_eval, pred))
+                val_score = float(accuracy_score(y_eval, pred))
                 metric_name = "accuracy"
     except Exception as exc:
         return _static_utility_importance(dataset_context, reason=f"xgboost_unavailable_or_failed: {exc}")
@@ -945,7 +954,7 @@ def _utility_feature_importance(
     return {
         "backend": backend,
         "metric": metric_name,
-        "test_score": _prompt_number(test_score) if test_score is not None else None,
+        "val_score": _prompt_number(val_score) if val_score is not None else None,
         "top_features": top_features,
     }
 
@@ -953,7 +962,7 @@ def _utility_feature_importance(
 def _real_utility_feature_importance_for_selected_evaluator(
     *,
     train_like_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     schema_card: dict[str, Any],
     stats_card: dict[str, Any],
     dataset_context: dict[str, Any],
@@ -964,7 +973,7 @@ def _real_utility_feature_importance_for_selected_evaluator(
     if str(config.utility_exact_evaluator) != "torch_lightweight_mlp":
         return _utility_feature_importance(
             train_like_df=train_like_df,
-            test_df=test_df,
+            utility_val_df=utility_val_df,
             schema_card=schema_card,
             dataset_context=dataset_context,
             seed=seed,
@@ -973,14 +982,14 @@ def _real_utility_feature_importance_for_selected_evaluator(
 
     column_order = list(schema_card.get("column_order", []))
     target = str(schema_card.get("target_column") or "")
-    if not column_order or target not in train_like_df.columns or target not in test_df.columns:
+    if not column_order or target not in train_like_df.columns or target not in utility_val_df.columns:
         return _static_utility_importance(dataset_context, reason="torch_lightweight_mlp_target_or_columns_unavailable")
-    if any(column not in train_like_df.columns or column not in test_df.columns for column in column_order):
+    if any(column not in train_like_df.columns or column not in utility_val_df.columns for column in column_order):
         return _static_utility_importance(dataset_context, reason="torch_lightweight_mlp_columns_unavailable")
 
     train_eval = train_like_df[column_order].dropna(subset=[target]).copy().reset_index(drop=True)
-    test_eval = test_df[column_order].dropna(subset=[target]).copy().reset_index(drop=True)
-    if train_eval.empty or test_eval.empty:
+    val_eval = utility_val_df[column_order].dropna(subset=[target]).copy().reset_index(drop=True)
+    if train_eval.empty or val_eval.empty:
         return _static_utility_importance(dataset_context, reason="torch_lightweight_mlp_empty_sample")
     if train_eval[target].astype(str).nunique(dropna=True) < 2:
         return _static_utility_importance(dataset_context, reason="torch_lightweight_mlp_single_target_class")
@@ -989,7 +998,7 @@ def _real_utility_feature_importance_for_selected_evaluator(
     nn_device = resolve_nn_device(config.nn_device, eval_device)
     selector = ParetoSelector(
         train_df=train_like_df[column_order].copy(),
-        holdout_df=test_df[column_order].copy(),
+        holdout_df=utility_val_df[column_order].copy(),
         schema_card=schema_card,
         stats_card=stats_card,
         seed=config.seed,
@@ -1006,7 +1015,7 @@ def _real_utility_feature_importance_for_selected_evaluator(
     report = compute_utility_exact_metrics(
         selector,
         train_eval,
-        test_eval,
+        val_eval,
         evaluator=config.utility_exact_evaluator,
         random_state=seed,
     )
@@ -1025,9 +1034,9 @@ def _real_utility_feature_importance_for_selected_evaluator(
     return {
         "backend": str(report.get("protocol") or "torch_lightweight_mlp"),
         "metric": metric,
-        "test_score": _prompt_number(report.get("overall")),
-        "test_score_direction": raw_direction,
-        "test_score_semantics": "raw_metric",
+        "val_score": _prompt_number(report.get("overall")),
+        "val_score_direction": raw_direction,
+        "val_score_semantics": "raw_metric",
         "feature_importance_method": report.get("feature_importance_method"),
         "runtime_model_device": report.get("runtime_model_device"),
         "regression_target_transform": report.get("regression_target_transform"),
@@ -1035,8 +1044,8 @@ def _real_utility_feature_importance_for_selected_evaluator(
         "regression_target_clip_max": report.get("regression_target_clip_max"),
         "utility_full_eval": True,
         "train_rows_used": int(len(train_eval)),
-        "test_rows_used": int(len(test_eval)),
-        "feature_importance_test_rows_used": int(len(test_eval)),
+        "val_rows_used": int(len(val_eval)),
+        "feature_importance_val_rows_used": int(len(val_eval)),
         "utility_exact_overall": _prompt_number(report.get("overall")),
         "utility_exact_raw_direction": raw_direction,
         "utility_exact_overall_semantics": "raw_metric",
@@ -1051,7 +1060,7 @@ def _static_utility_importance(dataset_context: dict[str, Any], *, reason: str) 
     return {
         "backend": "static_dataset_context",
         "reason": reason,
-        "test_score_semantics": "raw_metric",
+        "val_score_semantics": "raw_metric",
         "utility_exact_overall_semantics": "raw_metric",
         "top_features": [
             {"feature": str(feature), "importance": _prompt_number(1.0 / (idx + 1)), "rank": int(idx + 1)}
@@ -1256,9 +1265,13 @@ def _file_fingerprint(path: Path) -> dict[str, Any]:
     }
 
 
-def _stable_json_hash(payload: dict[str, Any]) -> str:
-    import hashlib
+def _frame_fingerprint(frame: pd.DataFrame) -> str:
+    # Row counts alone cannot distinguish validation or holdout files of equal size.
+    row_hashes = pd.util.hash_pandas_object(frame, index=False).to_numpy()
+    return hashlib.sha256(row_hashes.tobytes()).hexdigest()
 
+
+def _stable_json_hash(payload: dict[str, Any]) -> str:
     text = json.dumps(_json_safe(payload), ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
@@ -1352,7 +1365,7 @@ def _exact_reward_failure_reason(node: "ThetaNode") -> str | None:
 def build_real_utility_reference(
     *,
     train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     schema_card: dict[str, Any],
     stats_card: dict[str, Any],
     dataset_context: dict[str, Any],
@@ -1361,10 +1374,10 @@ def build_real_utility_reference(
     return {
         "dataset": config.dataset_name,
         "train_rows": int(len(train_df)),
-        "test_rows": int(len(test_df)),
+        "val_rows": int(len(utility_val_df)),
         "utility_feature_importance": _real_utility_feature_importance_for_selected_evaluator(
             train_like_df=train_df,
-            test_df=test_df,
+            utility_val_df=utility_val_df,
             schema_card=schema_card,
             stats_card=stats_card,
             dataset_context=dataset_context,
@@ -1402,7 +1415,7 @@ def build_real_utility_profile(
     *,
     config: V2MCTSConfig,
     train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     schema_card: dict[str, Any],
     stats_card: dict[str, Any],
     dataset_context: dict[str, Any],
@@ -1412,10 +1425,13 @@ def build_real_utility_profile(
 ) -> dict[str, Any]:
     cache_path = Path(context_dir) / "real_utility_profile.json"
     cache_key_payload = {
-        "version": "v2_real_utility_profile_v5_log_target_rmse",
+        "version": "v2_real_utility_profile_v6_val",
+        "train_fingerprint": _frame_fingerprint(train_df),
+        "val_fingerprint": _frame_fingerprint(utility_val_df),
+        "seed": config.seed,
         "dataset_name": config.dataset_name,
         "train_rows": int(len(train_df)),
-        "test_rows": int(len(test_df)),
+        "val_rows": int(len(utility_val_df)),
         "columns": list(schema_card.get("column_order", [])),
         "utility_diag_sample_size": int(config.utility_diag_sample_size),
         "utility_exact_evaluator": config.utility_exact_evaluator,
@@ -1436,7 +1452,7 @@ def build_real_utility_profile(
 
     profile = build_real_utility_reference(
         train_df=train_df,
-        test_df=test_df,
+        utility_val_df=utility_val_df,
         schema_card=schema_card,
         stats_card=stats_card,
         dataset_context=dataset_context,
@@ -1738,7 +1754,7 @@ def _utility_importance_for_selected_evaluator(
     *,
     config: V2MCTSConfig,
     train_like_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     schema_card: dict[str, Any],
     dataset_context: dict[str, Any],
     seed: int,
@@ -1751,7 +1767,7 @@ def _utility_importance_for_selected_evaluator(
             return rows
     return _utility_importance_for_profile(
         train_like_df=train_like_df,
-        test_df=test_df,
+        utility_val_df=utility_val_df,
         schema_card=schema_card,
         dataset_context=dataset_context,
         seed=seed,
@@ -1762,7 +1778,7 @@ def _utility_importance_for_selected_evaluator(
 def _utility_importance_for_profile(
     *,
     train_like_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     schema_card: dict[str, Any],
     dataset_context: dict[str, Any],
     seed: int,
@@ -1770,7 +1786,7 @@ def _utility_importance_for_profile(
 ) -> list[dict[str, Any]]:
     report = _utility_feature_importance(
         train_like_df=train_like_df,
-        test_df=test_df,
+        utility_val_df=utility_val_df,
         schema_card=schema_card,
         dataset_context=dataset_context,
         seed=seed,
@@ -1796,7 +1812,7 @@ def build_source_profiles(
     sources: dict[str, SourceInfo],
     train_df: pd.DataFrame,
     holdout_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     schema_card: dict[str, Any],
     stats_card: dict[str, Any],
     dataset_context: dict[str, Any],
@@ -1825,6 +1841,10 @@ def build_source_profiles(
         sample_rows = max(1, min(requested_sample_rows, train_rows))
     cache_key_payload = {
         "version": SOURCE_PROFILE_VERSION,
+        "train_fingerprint": _frame_fingerprint(train_df),
+        "hold_fingerprint": _frame_fingerprint(holdout_df),
+        "val_fingerprint": _frame_fingerprint(utility_val_df),
+        "seed": config.seed,
         "dataset_name": config.dataset_name,
         "mode": config.mode,
         "smoke": bool(config.smoke),
@@ -1854,10 +1874,10 @@ def build_source_profiles(
 
     profile_train_path = Path(context_dir) / "profile_eval_train.csv"
     profile_holdout_path = Path(context_dir) / "profile_eval_holdout.csv"
-    profile_test_path = Path(context_dir) / "profile_eval_test.csv"
+    profile_val_path = Path(context_dir) / "profile_eval_validation.csv"
     save_csv(profile_train_path, train_df[column_order])
     save_csv(profile_holdout_path, holdout_df[column_order])
-    save_csv(profile_test_path, test_df[column_order])
+    save_csv(profile_val_path, utility_val_df[column_order])
 
     eval_device = resolve_eval_device(config.eval_device)
     nn_device = resolve_nn_device(config.nn_device, eval_device)
@@ -1883,7 +1903,7 @@ def build_source_profiles(
         device=eval_device,
         metric_list=["density", "dcr"],
         real_data_path=profile_train_path,
-        test_data_path=profile_test_path,
+        test_data_path=profile_holdout_path,
         val_data_path=profile_holdout_path,
         dcr_repeats=int(getattr(config, "dcr_repeats", 10)),
         dcr_cap=int(getattr(config, "dcr_cap", 0) or 0),
@@ -1929,7 +1949,8 @@ def build_source_profiles(
                 selector=selector,
                 runner=runner,
                 eval_dir=eval_dir,
-                test_df=test_df[column_order].copy(),
+                utility_eval_df=utility_val_df[column_order].copy(),
+                search_validation=True,
             )
             summary["audit_metrics"] = build_audit_metrics(summary)
             details = _read_metric_details(eval_dir, sample_name)
@@ -1937,7 +1958,7 @@ def build_source_profiles(
             utility_feature_importance = _utility_importance_for_selected_evaluator(
                 config=config,
                 train_like_df=sample_df,
-                test_df=test_df[column_order],
+                utility_val_df=utility_val_df[column_order],
                 schema_card=schema_card,
                 dataset_context=dataset_context,
                 seed=seed + 97,
@@ -2325,7 +2346,7 @@ def _real_utility_for_prompt(real_utility_reference: dict[str, Any]) -> dict[str
     output: dict[str, Any] = {
         "dataset": real_utility_reference.get("dataset"),
         "train_rows": real_utility_reference.get("train_rows"),
-        "test_rows": real_utility_reference.get("test_rows"),
+        "val_rows": real_utility_reference.get("val_rows", real_utility_reference.get("test_rows")),
         "utility_feature_importance": _compact_utility_importance_for_prompt(
             utility,
             limit=UTILITY_IMPORTANCE_PROMPT_LIMIT,
@@ -3829,6 +3850,7 @@ def _rollout_node(
         d_cur_size=config.d_cur_size,
         max_theta_pairs=config.max_theta_pairs,
         rollout_dir=rollout_dir,
+        reference_split_dir=config.reference_split_dir,
         d_cur_source="synthetic",
         holdout_fraction=config.holdout_fraction,
         source="tabdiff",
@@ -3868,7 +3890,7 @@ def _attach_result(
     config: V2MCTSConfig,
     schema_card: dict[str, Any],
     dataset_context: dict[str, Any],
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
 ) -> None:
     theta_node.rollout_dir = Path(result.artifact_dir)
     theta_node.guard_pass = bool(result.guard.get("pass", False))
@@ -3901,7 +3923,7 @@ def _attach_result(
         config=config,
         schema_card=schema_card,
         dataset_context=dataset_context,
-        test_df=test_df,
+        utility_val_df=utility_val_df,
         pareto_df=result.pareto_df,
     )
     theta_node.feedback["diagnostics"] = diagnostics
@@ -3915,7 +3937,7 @@ def _theta_diagnostics_from_rollout(
     config: V2MCTSConfig,
     schema_card: dict[str, Any],
     dataset_context: dict[str, Any],
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     pareto_df: pd.DataFrame,
 ) -> dict[str, Any]:
     dcr_quantiles = {"available": False}
@@ -3938,7 +3960,7 @@ def _theta_diagnostics_from_rollout(
     utility_feature_importance = _utility_importance_for_selected_evaluator(
         config=config,
         train_like_df=pareto_df,
-        test_df=test_df,
+        utility_val_df=utility_val_df,
         schema_card=schema_card,
         dataset_context=dataset_context,
         seed=config.seed + sum(ord(ch) for ch in theta_node.theta_id),
@@ -4748,7 +4770,7 @@ def _evaluate_proposals(
     config: V2MCTSConfig,
     schema_card: dict[str, Any],
     dataset_context: dict[str, Any],
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     s_node: SNode,
     parent: ThetaNode | None,
     theta_nodes: dict[str, ThetaNode],
@@ -4853,7 +4875,7 @@ def _evaluate_proposals(
                 config=config,
                 schema_card=schema_card,
                 dataset_context=dataset_context,
-                test_df=test_df,
+                utility_val_df=utility_val_df,
             )
             _refresh_theta_best_reward_path(theta_nodes, node_id)
             _refresh_s_best_reward(s_node, theta_nodes)
@@ -4908,6 +4930,8 @@ def run_v2_mcts(config: V2MCTSConfig, client: LLMClient | None = None) -> V2RunR
         dataset_name=config.dataset_name,
         seed=config.seed,
         holdout_fraction=config.holdout_fraction,
+        reference_split_dir=config.reference_split_dir,
+        search_validation=True,
     )
     cards = build_and_save_cards(
         train_df=dataset_ctx.train_df.copy(),
@@ -4927,11 +4951,14 @@ def run_v2_mcts(config: V2MCTSConfig, client: LLMClient | None = None) -> V2RunR
     config = adapt_census_v2_source_mode(config, sources)
     save_json(context_dir / "source_registry.json", _json_safe({key: info.__dict__ for key, info in sources.items()}))
     save_json(context_dir / "dataset_prompt_context.json", dataset_prompt_context)
-    save_json(context_dir / "run_config.json", _json_safe(config.__dict__))
+    save_json(context_dir / "run_config.json", _json_safe({
+        **config.__dict__,
+        "search_evaluation_sources": dataset_ctx.search_evaluation_sources,
+    }))
     real_utility_reference = build_real_utility_profile(
         config=config,
         train_df=dataset_ctx.train_df.copy(),
-        test_df=dataset_ctx.test_df.copy(),
+        utility_val_df=dataset_ctx.utility_val_df.copy(),
         schema_card=schema_card,
         stats_card=stats_card,
         dataset_context=dataset_prompt_context,
@@ -4948,7 +4975,7 @@ def run_v2_mcts(config: V2MCTSConfig, client: LLMClient | None = None) -> V2RunR
             sources=sources,
             train_df=dataset_ctx.train_df.copy(),
             holdout_df=dataset_ctx.holdout_df.copy(),
-            test_df=dataset_ctx.test_df.copy(),
+            utility_val_df=dataset_ctx.utility_val_df.copy(),
             schema_card=schema_card,
             stats_card=stats_card,
             dataset_context=dataset_prompt_context,
@@ -5048,7 +5075,7 @@ def run_v2_mcts(config: V2MCTSConfig, client: LLMClient | None = None) -> V2RunR
             config=config,
             schema_card=schema_card,
             dataset_context=dataset_prompt_context,
-            test_df=dataset_ctx.test_df.copy(),
+            utility_val_df=dataset_ctx.utility_val_df.copy(),
             s_node=s_node,
             parent=None,
             theta_nodes=theta_nodes,
@@ -5245,7 +5272,7 @@ def run_v2_mcts(config: V2MCTSConfig, client: LLMClient | None = None) -> V2RunR
                 config=config,
                 schema_card=schema_card,
                 dataset_context=dataset_prompt_context,
-                test_df=dataset_ctx.test_df.copy(),
+                utility_val_df=dataset_ctx.utility_val_df.copy(),
                 s_node=batch_s_node,
                 parent=None if batch_transfer else batch_parent,
                 theta_nodes=theta_nodes,

@@ -39,3 +39,4 @@ class MCTSGuideConfig:
     llm_retry_backoff: float = 3.0
     prompt_pack_dir: Path = Path("prompt_pack")
     refine_prompt_use_dataset_priors: bool = True
+    reference_split_dir: Path | None = None

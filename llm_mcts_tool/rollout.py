@@ -23,6 +23,7 @@ from post_selection_tool.preselect import build_preselected_valid
 from post_selection_tool.reward_candidate_v2 import refine_selection_for_reward_v2
 from post_selection_tool.timing import log_pipeline_stages, nsga_selection_path, record_pipeline_stage
 from post_selection_tool.validation import build_cards_and_validate, initialize_selector_and_pool
+from postprocess.tabdiff_protocol import search_partition_scope
 from postprocess.tabdiff_utils import find_latest_tabdiff_sample
 
 from .feedback import build_guard, build_rollout_feedback
@@ -70,6 +71,7 @@ class GuidedRolloutConfig:
     rollout_reward_candidate_v2_min_proxy_delta: float = 0.0
     rollout_reward_candidate_v2_fidelity_floor_eps: float = 0.015
     rollout_reward_candidate_v2_utility_floor_eps: float = 0.02
+    reference_split_dir: Path | None = None
 
 
 @dataclass
@@ -140,6 +142,7 @@ def _build_core_config(config: GuidedRolloutConfig, theta: StrategyTheta) -> Cor
     mcts_dir = rollout_dir.parent.parent
     return apply_census_runtime_profile(CoreSelectionConfig(
         synthetic_csv=_resolve_rollout_synthetic_csv(config),
+        reference_split_dir=config.reference_split_dir,
         dataset_name=config.dataset_name,
         exp_name=rollout_dir.name,
         artifact_dir=rollout_dir.parent,
@@ -486,6 +489,7 @@ def _evaluate_rollout_selection(config: GuidedRolloutConfig, pareto_df: pd.DataF
     rollout_dir = Path(config.rollout_dir)
     metric_config = MetricConfig(
         dataset_name=config.dataset_name,
+        reference_split_dir=config.reference_split_dir,
         exp_name=rollout_dir.name,
         artifact_dir=rollout_dir.parent,
         shared_artifact_dir=rollout_dir.parent.parent / "shared",
@@ -502,10 +506,17 @@ def _evaluate_rollout_selection(config: GuidedRolloutConfig, pareto_df: pd.DataF
     metric_config = apply_census_runtime_profile(metric_config)
     return evaluate_single_selection(
         config=metric_config,
+        search_validation=True,
         selection_name="selection_pareto",
         df=pareto_df,
         eval_dir=rollout_dir / "eval",
     )
+
+
+def prepare_search_context(config: CoreSelectionConfig):
+    # The shared selector loads its context internally, without a search-stage argument.
+    with search_partition_scope():
+        return prepare_context(config)
 
 
 def run_guided_pareto_rollout(
@@ -518,7 +529,7 @@ def run_guided_pareto_rollout(
         config = GuidedRolloutConfig(**{**asdict(config), "theta_id": use_theta_id})
 
     core_config = _build_core_config(config, theta)
-    state = prepare_context(core_config)
+    state = prepare_search_context(core_config)
     state = build_cards_and_validate(state, show_progress=progress_enabled(core_config))
     state = initialize_selector_and_pool(state)
     state = build_preselected_valid(state)
@@ -576,6 +587,7 @@ def run_guided_pareto_rollout(
         _json_safe(
             {
                 "Q_self": reward,
+                "search_evaluation_sources": metrics_summary["search_evaluation_sources"],
                 "reward": reward,
                 "reward_available": reward_available,
                 "guard_pass": bool(guard.get("pass", False)),

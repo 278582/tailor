@@ -37,6 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exp-name", type=str, default="adult_llm_mcts_v2")
     parser.add_argument("--artifact-dir", type=Path, default=Path("artifacts/llm_mcts_v2/adult"))
     parser.add_argument("--sample-root", type=Path, default=Path("third_party/sample"))
+    parser.add_argument("--reference-split-dir", type=Path, help="Directory containing search val.csv and hold.csv.")
     parser.add_argument("--prompt-pack-dir", type=Path, default=Path("prompt_pack"))
     parser.add_argument("--mode", choices=["mixed", "single"], default="mixed")
     parser.add_argument("--sources", type=str, default="great,smote,tabdiff,tabsyn")
@@ -201,6 +202,7 @@ def config_from_args(args: argparse.Namespace) -> V2MCTSConfig:
         exp_name=args.exp_name,
         artifact_dir=args.artifact_dir,
         sample_root=args.sample_root,
+        reference_split_dir=args.reference_split_dir,
         prompt_pack_dir=args.prompt_pack_dir,
         source_names=_parse_sources(args.sources),
         mode=args.mode,

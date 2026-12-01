@@ -39,6 +39,8 @@ def _build_context(config: MCTSGuideConfig, archive: MCTSArchive) -> ProposalCon
         dataset_name=config.dataset_name,
         seed=config.seed,
         holdout_fraction=config.holdout_fraction,
+        reference_split_dir=config.reference_split_dir,
+        search_validation=True,
     )
     cards = build_and_save_cards(
         train_df=dataset_ctx.train_df.copy(),
@@ -62,6 +64,7 @@ def _build_context(config: MCTSGuideConfig, archive: MCTSArchive) -> ProposalCon
             "dataset_name": config.dataset_name,
             "target_column": cards.schema_card["target_column"],
             "feature_columns": feature_columns,
+            "search_evaluation_sources": dataset_ctx.search_evaluation_sources,
             "column_types": {
                 column: info.get("type") for column, info in cards.schema_card.get("columns", {}).items()
             },
@@ -154,6 +157,7 @@ def _rollout_config(config: MCTSGuideConfig, archive: MCTSArchive, node: MCTSNod
         d_cur_size=config.d_cur_size,
         max_theta_pairs=config.max_theta_pairs,
         rollout_dir=archive.rollouts_dir / node.theta_id,
+        reference_split_dir=config.reference_split_dir,
         d_cur_source=config.d_cur_source,
         holdout_fraction=config.holdout_fraction,
         source=config.source,
