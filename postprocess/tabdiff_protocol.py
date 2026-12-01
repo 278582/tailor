@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -8,10 +11,21 @@ from typing import Any
 import pandas as pd
 
 from .data_io import load_csv, save_csv
-from .tabdiff_utils import get_tabdiff_paths
+from .tabdiff_utils import TabDiffPaths, get_tabdiff_paths
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
+_SEARCH_PARTITIONS = ContextVar("tabdiff_search_partitions", default=False)
+
+
+@contextmanager
+def search_partition_scope() -> Iterator[None]:
+    """Use search splits inside selection-core calls that load their own context."""
+    token = _SEARCH_PARTITIONS.set(True)
+    try:
+        yield
+    finally:
+        _SEARCH_PARTITIONS.reset(token)
 
 
 _TABDIFF_SELECTION_OVERRIDES: dict[str, dict[str, Any]] = {
@@ -82,13 +96,26 @@ class TabDiffSelectionContext:
     privacy_sensitive_columns: list[str]
     artifact_root: Path
     train_source_path: Path
-    test_source_path: Path
+    test_source_path: Path | None
     holdout_source_path: Path
     holdout_fraction: float
     holdout_strategy: str
 
-    def to_manifest(self) -> dict[str, Any]:
+    utility_val_df: pd.DataFrame | None = None
+    utility_val_source_path: Path | None = None
+
+    @property
+    def search_evaluation_sources(self) -> dict[str, str]:
+        if self.utility_val_source_path is None:
+            raise ValueError("Search provenance requires a context loaded with search_validation=True")
         return {
+            "utility_validation_source_path": str(self.utility_val_source_path),
+            "dcr_reference_source_path": str(self.holdout_source_path),
+            "repair_holdout_source_path": str(self.holdout_source_path),
+        }
+
+    def to_manifest(self) -> dict[str, Any]:
+        manifest = {
             "dataset_name": self.dataset_name,
             "logical_name": self.logical_name,
             "task_type": self.task_type,
@@ -99,7 +126,7 @@ class TabDiffSelectionContext:
             "privacy_sensitive_columns": self.privacy_sensitive_columns,
             "artifact_root": str(self.artifact_root),
             "train_source_path": str(self.train_source_path),
-            "test_source_path": str(self.test_source_path),
+            "test_source_path": str(self.test_source_path) if self.test_source_path is not None else None,
             "holdout_source_path": str(self.holdout_source_path),
             "holdout_fraction": self.holdout_fraction,
             "holdout_strategy": self.holdout_strategy,
@@ -107,16 +134,14 @@ class TabDiffSelectionContext:
             "holdout_rows": int(len(self.holdout_df)),
             "test_rows": int(len(self.test_df)),
         }
+        if self.utility_val_df is not None:
+            manifest.update(self.search_evaluation_sources, utility_val_rows=len(self.utility_val_df))
+        return manifest
 
 
-def _repo_synthetic_split_paths(dataset_name: str) -> dict[str, Path] | None:
-    base = ROOT_DIR / "synthetic" / dataset_name
-    train_path = base / "train.csv"
-    hold_path = base / "hold.csv"
-    test_path = base / "test.csv"
-    if train_path.exists() and hold_path.exists() and test_path.exists():
-        return {"train": train_path, "hold": hold_path, "test": test_path}
-    return None
+def _tabdiff_reference_path(paths: TabDiffPaths, name: str) -> Path:
+    synthetic_path = paths.synthetic_dir / name
+    return synthetic_path if synthetic_path.is_file() else paths.data_dir / name
 
 
 def _load_info(dataset_name: str) -> dict[str, Any]:
@@ -211,56 +236,52 @@ def resolve_tabdiff_selection_context(
     holdout_fraction: float = 0.1,
     reference_split_dir: Path | None = None,
     load_test: bool = True,
+    *,
+    search_validation: bool = False,
 ) -> TabDiffSelectionContext:
+    search_validation = search_validation or _SEARCH_PARTITIONS.get()
     paths = get_tabdiff_paths(dataset_name)
     override = _dataset_override(dataset_name)
     info = normalize_tabdiff_info(dataset_name, _load_info(dataset_name))
     logical_name = str(override.get("logical_name", dataset_name))
 
-    repo_splits = _repo_synthetic_split_paths(dataset_name)
-    if reference_split_dir is not None:
-        if repo_splits is None:raise ValueError('Explicit reference directory requires repository train data')
-        base=Path(reference_split_dir)
-        if not (base/'hold.csv').is_file() or not (base/'test.csv').is_file():raise FileNotFoundError(str(base))
-        repo_splits={**repo_splits,'hold':base/'hold.csv','test':base/'test.csv'}
-    hold_path: Path | None = None
-    if repo_splits is not None:
-        train_path = repo_splits["train"]
-        hold_path = repo_splits["hold"]
-        test_path = repo_splits["test"]
-        holdout_strategy = "repo_synthetic_train_hold_test"
+    eval_filename = "val.csv" if search_validation else "test.csv"
+    repo_dir = ROOT_DIR / "synthetic" / dataset_name
+    train_path = repo_dir / "train.csv"
+    use_repo_layout = train_path.is_file() and (
+        search_validation or ((repo_dir / "hold.csv").is_file() and (repo_dir / eval_filename).is_file())
+    )
+    if reference_split_dir is not None or use_repo_layout:
+        reference_dir = Path(reference_split_dir) if reference_split_dir is not None else repo_dir
+        hold_path = reference_dir / "hold.csv"
+        eval_path = reference_dir / eval_filename
+        holdout_strategy = "repo_synthetic_train_hold_val" if search_validation else "repo_synthetic_train_hold_test"
     else:
         synthetic_train_path = paths.synthetic_dir / "real.csv"
-        synthetic_val_path = paths.synthetic_dir / "val.csv"
-        synthetic_test_path = paths.synthetic_dir / "test.csv"
-        train_path = synthetic_train_path if synthetic_train_path.exists() else paths.data_dir / "train.csv"
-        val_path = synthetic_val_path if synthetic_val_path.exists() else paths.data_dir / "val.csv"
-        test_path = synthetic_test_path if synthetic_test_path.exists() else paths.data_dir / "test.csv"
-        hold_path = val_path if val_path.exists() else None
-        holdout_strategy = "val_as_holdout_full_train" if hold_path is not None else "test_as_holdout_full_train"
-    if not train_path.exists():
-        raise FileNotFoundError(f"Cannot resolve TabDiff train split for dataset={dataset_name}: {train_path}")
-    if not test_path.exists():
-        raise FileNotFoundError(f"Cannot resolve TabDiff test split for dataset={dataset_name}: {test_path}")
+        train_path = synthetic_train_path if synthetic_train_path.is_file() else paths.data_dir / "train.csv"
+        eval_path = _tabdiff_reference_path(paths, eval_filename)
+        hold_path = _tabdiff_reference_path(paths, "val.csv")
+        holdout_strategy = "val_as_holdout_full_train"
+        if search_validation:
+            legacy_hold = _tabdiff_reference_path(paths, "hold.csv")
+            if legacy_hold.is_file():
+                hold_path = legacy_hold
+                holdout_strategy = "hold_as_holdout_full_train"
+        elif not hold_path.is_file():
+            hold_path = eval_path
+            holdout_strategy = "test_as_holdout_full_train"
 
-    train_full_df = normalize_tabdiff_dataframe_columns(
-        dataset_name,
-        _normalize_split(load_csv(train_path), info=info),
-    )
-    test_df = (normalize_tabdiff_dataframe_columns(
-        dataset_name, _normalize_split(load_csv(test_path), info=info)
-    ) if load_test else train_full_df.iloc[:0].copy())
-    if hold_path is not None and hold_path.exists():
-        holdout_df = normalize_tabdiff_dataframe_columns(
-            dataset_name,
-            _normalize_split(load_csv(hold_path), info=info),
-        ).reset_index(drop=True)
-    else:
-        holdout_df = test_df.copy().reset_index(drop=True)
-        hold_path = test_path
+    for path in (train_path, eval_path, hold_path):
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing required split for dataset={dataset_name}: {path}")
+
+    def read_split(path: Path) -> pd.DataFrame:
+        return normalize_tabdiff_dataframe_columns(dataset_name, _normalize_split(load_csv(path), info=info))
 
     # Keep holdout_fraction for CLI/API compatibility; selection now uses full train and a file-backed holdout.
-    train_df = train_full_df.reset_index(drop=True)
+    train_df = read_split(train_path)
+    eval_df = read_split(eval_path) if search_validation or load_test else train_df.iloc[:0].copy()
+    holdout_df = eval_df.copy() if hold_path == eval_path else read_split(hold_path)
 
     target_column = _resolve_target_column(dataset_name=dataset_name, info=info, override=override)
     raw_column_names = info.get("column_names")
@@ -291,7 +312,7 @@ def resolve_tabdiff_selection_context(
         task_type=task_type,
         train_df=train_df,
         holdout_df=holdout_df,
-        test_df=test_df,
+        test_df=train_df.iloc[:0].copy() if search_validation else eval_df,
         target_column=target_column,
         numerical_columns=numerical_columns,
         categorical_columns=categorical_columns,
@@ -299,10 +320,12 @@ def resolve_tabdiff_selection_context(
         privacy_sensitive_columns=privacy_sensitive_columns,
         artifact_root=artifact_root,
         train_source_path=train_path,
-        test_source_path=test_path,
+        test_source_path=None if search_validation else eval_path,
         holdout_source_path=hold_path,
         holdout_fraction=float(holdout_fraction),
         holdout_strategy=holdout_strategy,
+        utility_val_df=eval_df if search_validation else None,
+        utility_val_source_path=eval_path if search_validation else None,
     )
 
 
