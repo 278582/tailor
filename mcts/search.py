@@ -68,7 +68,7 @@ def _evaluate_proposal(
     config: V2MCTSConfig,
     schema_card: dict[str, Any],
     dataset_context: dict[str, Any],
-    test_df: pd.DataFrame,
+    utility_val_df: pd.DataFrame,
     s_node: SNode,
     parent: ThetaNode | None,
     theta_nodes: dict[str, ThetaNode],
@@ -134,7 +134,7 @@ def _evaluate_proposal(
             config=config,
             schema_card=schema_card,
             dataset_context=dataset_context,
-            test_df=test_df,
+            utility_val_df=utility_val_df,
         )
         theta_node.visits = 1
         propagation = backpropagate(theta_nodes=theta_nodes, s_node=s_node, start_node_id=node_id)
@@ -167,9 +167,8 @@ def run_mcts_column_search(
     if extended and rollout_fn is _rollout_node:
         from greedy.rollout_adapter import rollout_node
         rollout_fn = rollout_node
-    if config.evaluation_dcr_align_mode == "query_batches_full_train_v1":
-        if not config.evaluation_enable_hold_dcr or not 1 <= config.evaluation_dcr_repeats <= 4:
-            raise ValueError("query-batch DCR requires hold DCR and 1..4 repeats")
+    if config.evaluation_dcr_align_mode == "query_batches_full_train_v1" and not 1 <= config.evaluation_dcr_repeats <= 4:
+        raise ValueError("query-batch DCR requires 1..4 repeats")
     missing = [key for key in DATASET_SEARCH_FILL_FIELDS if getattr(v2, key) is None]
     if missing:
         raise ValueError(f"dataset search defaults missing after materialize: {', '.join(missing)}")
@@ -191,7 +190,8 @@ def run_mcts_column_search(
         dataset_name=v2.dataset_name,
         seed=v2.seed,
         holdout_fraction=v2.holdout_fraction,
-        **({"reference_split_dir": config.reference_split_dir} if config.reference_split_dir is not None else {}),
+        reference_split_dir=config.reference_split_dir,
+        search_validation=True,
     )
     cards = build_and_save_cards(
         train_df=dataset_ctx.train_df.copy(),
@@ -222,11 +222,15 @@ def run_mcts_column_search(
     v2 = adapt_census_v2_source_mode(v2, sources)
     save_json(context_dir / "source_registry.json", _json_safe({key: info.__dict__ for key, info in sources.items()}))
     save_json(context_dir / "dataset_prompt_context.json", dataset_prompt_context)
+    run_metadata = {
+        **mcts_run_metadata(config),
+        "search_evaluation_sources": dataset_ctx.search_evaluation_sources,
+    }
     save_json(
         context_dir / "run_config.json",
         {
             **_json_safe(v2.__dict__),
-            **mcts_run_metadata(config),
+            **run_metadata,
             "effective_column_caps": column_caps,
         },
     )
@@ -306,7 +310,7 @@ def run_mcts_column_search(
             config=v2,
             schema_card=schema_card,
             dataset_context=dataset_prompt_context,
-            test_df=dataset_ctx.test_df.copy(),
+            utility_val_df=dataset_ctx.utility_val_df.copy(),
             s_node=s_node,
             parent=parent,
             theta_nodes=theta_nodes,
@@ -429,7 +433,7 @@ def run_mcts_column_search(
     save_json(
         mcts_dir / "mcts_summary.json",
         {
-            **mcts_run_metadata(config),
+            **run_metadata,
             "effective_column_caps": column_caps,
             "final_status": final_status,
             "final_node_id": None if final_node is None else final_node.node_id,

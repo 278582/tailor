@@ -132,7 +132,7 @@ def config_from_args(args: argparse.Namespace) -> MCTSColumnConfig:
         greedy_focus_size=int(args.greedy_focus_size),
         greedy_max_size=int(args.greedy_max_size),
         greedy_max_fraction=args.greedy_max_fraction,
-        reference_split_dir=args.reference_split_dir or Path(__file__).resolve().parents[1] / "synthetic" / args.dataset_name,
+        reference_split_dir=args.reference_split_dir,
         evaluation_dcr_align_mode=args.dcr_align_mode,
         evaluation_dcr_repeats=args.dcr_repeats,
         evaluation_dcr_seed=args.dcr_seed,

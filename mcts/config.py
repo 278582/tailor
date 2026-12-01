@@ -49,5 +49,5 @@ def mcts_run_metadata(config: MCTSColumnConfig):
         early_stop_stagnation_events=config.early_stop_stagnation_events, ucb_c=config.ucb_c,
         single_source=config.single_source, evaluation_dcr_protocol=config.evaluation_dcr_align_mode,
         repair_signal_protocol="existing legacy_v19 full-train/hold per-row signals; unchanged column scopes",
-        test_used_for_outer_search_reward=True,
+        utility_evaluation_role="search_validation",
     )
